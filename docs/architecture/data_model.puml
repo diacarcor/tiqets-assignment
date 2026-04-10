@@ -1,0 +1,35 @@
+@startuml ERD
+
+!define INDEX(x) <color:#1565C0>x</color>
+
+entity "Customer" as customer {
+  *id : number <<PK>>
+  --
+  *name : varchar
+  email : varchar
+  ==
+  INDEX(idx_customer_id)
+}
+
+entity "Order" as order {
+  *id : number <<PK>>
+  --
+  *customer_id : number <<FK>>
+  date : datetime
+  ==
+  INDEX(idx_order_id)
+  INDEX(idx_order_customer_id)
+}
+
+entity "Barcode" as barcode {
+ *barcode : number <<PK>>
+ --
+ order_id : number <<FK, nullable>>
+ ==
+ INDEX(idx_barcode)
+ INDEX(idx_barcode_order_id)
+}
+
+customer ||--o{ order : places
+order ||--o{ barcode : has
+@enduml

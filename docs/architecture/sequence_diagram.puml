@@ -1,0 +1,134 @@
+@startuml sequence_diagram
+title Tiqets Assignment - Application Sequence Diagram
+
+actor User
+participant "main.py" as Main
+participant "FileValidator" as FV
+participant "DataValidator" as DV
+participant "DataProcessor" as DP
+participant "CsvRepository" as Repo
+participant "writer" as Writer
+database "DuckDB" as DB
+collections "Output Files\n& Logs" as Output
+
+User -> Main : run "main.py"
+
+activate Main
+Main -> Repo : get_connection()
+activate Repo
+Repo -> DB : duckdb.connect()
+activate DB
+DB --> Repo : connection
+Repo --> Main : connection (context manager)
+
+Main -> FV : validate_files()
+activate FV
+
+note right of FV
+  Checks:
+  - files exists and is not empty
+  - is a file (not dir)
+  - has .csv extension
+  - column names
+end note
+
+alt Validation fails
+  FV --> Main : raises ValueError
+  Main -> Output : logger.error(message)
+  Main --> User : exit
+end
+
+FV --> Main : validation passed
+deactivate FV
+
+Main -> DV : get duplicated_barcodes\n(@cached_property)
+activate DV
+
+DV -> Repo : get_duplicate_barcodes()
+Repo -> DB : SELECT barcode FROM barcodes\nGROUP BY barcode HAVING COUNT(*) > 1
+DB --> Repo : duplicate barcodes
+Repo --> DV : set of barcode strings
+DV --> Main : duplicated_barcodes (cached)
+
+Main -> DV : get orders_without_barcodes\n(@cached_property)
+DV -> Repo : get_orders_without_barcodes()
+Repo -> DB : SELECT order_id FROM orders\nLEFT JOIN barcodes WHERE barcode IS NULL
+DB --> Repo : order_ids with no barcodes
+Repo --> DV : set of order_id strings
+DV --> Main : orders_without_barcodes (cached)
+
+Main -> DV : get orders_with_duplicated_barcodes\n(@cached_property)
+DV -> Repo : get_orders_with_duplicated_barcodes(duplicated_barcodes)
+Repo -> DB : SELECT order_id, barcode FROM barcodes\nINNER JOIN orders WHERE barcode IN (duplicates)
+DB --> Repo : list of {order_id, barcode}
+Repo --> DV : list of dicts
+DV --> Main : orders_with_duplicated_barcodes (cached)
+
+deactivate DV
+
+Main -> Writer : report_invalid_items(\n  duplicated_barcodes,\n  orders_without_barcodes,\n  orders_with_duplicated_barcodes\n)
+activate Writer
+Writer -> Output : logger.warning("Duplicate barcode: {barcode}")
+Writer -> Output : logger.warning("Order without barcodes: {order_id}")
+Writer -> Output : logger.warning("Order with duplicated barcode: {order_id}, {barcode}")
+deactivate Writer
+
+Main -> DP : get_orders_by_customer()
+activate DP
+
+DP -> Repo : get_orders_by_customer()
+Repo -> DB : SELECT customer_id, order_id,\nLIST(barcode) AS barcodes_ids\nFROM orders INNER JOIN barcodes\nGROUP BY customer_id, order_id
+DB --> Repo : rows as generator
+Repo --> DP : generator of {customer_id, order_id, barcodes_ids}
+DP -> DP : filter out orders with duplicated barcodes
+DP --> Main : filtered generator
+
+Main -> Writer : create_orders_by_customer_output(\n  orders_by_customer, output_path\n)
+activate Writer
+Writer -> Output : write CSV header\n[customer_id, order_id, barcodes_ids]
+loop for each order row
+  Writer -> Output : write CSV row\n(barcodes_ids as JSON array)
+end
+
+alt File write fails
+  Writer --> Main : raises OutputError
+  Main -> Output : logger.error(message)
+end
+
+deactivate Writer
+
+Main -> DP : get_top5_customers()
+DP -> Repo : get_top5_customers()
+Repo -> DB : SELECT customer_id, COUNT(barcode) AS tickets_amount\nFROM orders INNER JOIN barcodes\nGROUP BY customer_id ORDER BY tickets_amount DESC LIMIT 5
+DB --> Repo : top 5 rows
+Repo --> DP : list of {customer_id, tickets_amount}
+DP --> Main : top 5 customers
+
+Main -> Writer : report_top5_customers(top5_customers)
+activate Writer
+Writer -> Output : logger.info("Top 5 customers:\n{customer_id}, {tickets_amount}")
+deactivate Writer
+
+Main -> DP : get_unused_barcodes_amount()
+DP -> Repo : get_unused_barcodes_amount()
+Repo -> DB : SELECT COUNT(*) FROM barcodes\nWHERE order_id IS NULL OR order_id = ''\nAND barcode NOT IN (duplicates)
+DB --> Repo : count integer
+Repo --> DP : unused barcodes count
+DP --> Main : unused count
+
+deactivate DP
+
+Main -> Writer : report_unused_barcodes_amount(count)
+activate Writer
+Writer -> Output : logger.info("Barcodes left: {count}")
+deactivate Writer
+
+Main -> Repo : __exit__ (context manager cleanup)
+Repo -> DB : conn.close()
+deactivate DB
+deactivate Repo
+
+Main --> User : exit (status 0)
+deactivate Main
+
+@enduml
